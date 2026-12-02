@@ -2,7 +2,7 @@
 
 Predicting the failure of French construction firms from their tax-return accounts, in R.
 
-This is my take-home exam for the Scoring course of the M2 Economics of Global Risks at Toulouse School of Economics (2026-2027). The analysis is one Quarto document, `scoring_take_home_final.qmd`, and its rendered output, `scoring_take_home_final.html`.
+This is my take-home exam for the Scoring course of the M2 Economics of Global Risks at Toulouse School of Economics (2026-2027). The analysis is one Quarto document, `scoring_take_home_final.qmd`. Its rendered output, with all tables and figures, is at https://paul-elie-cros.github.io/credit-scoring-construction-firms/ (the file is `docs/index.html`).
 
 ## Data
 
