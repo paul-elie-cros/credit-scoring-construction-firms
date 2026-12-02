@@ -1,0 +1,6 @@
+exam_data.csv
+exam_boxes_dictionary.csv
+*.Rproj
+.Rproj.user/
+.Rhistory
+*_files/

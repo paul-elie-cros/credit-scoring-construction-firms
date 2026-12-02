@@ -1,0 +1,934 @@
+---
+title: "Scoring Take-Home Exam: Predicting Failures of French Construction Firms"
+author: "Paul Cros"
+date: "28 October 2026"
+format:
+  html:
+    toc: true
+    toc-location: right
+    theme: flatly
+    code-fold: false
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 9, fig.height = 5.5)
+```
+
+## Introduction and setup
+
+I load the dataset, convert categorical variables into factors, and split the sample into the 2021 training cohort and the 2022 testing cohort. I do this to evaluate the models in a realistic out-of-time setting and fix the AUC direction (`direction = "<"`) so a higher score always means higher risk. I conclude that there are no missing values, total assets are always positive (`EE > 0`), and because failures are over-sampled (~22%), model outputs are relative risk scores rather than true probabilities of default (PDs).
+
+```{r}
+library(tidyverse)
+library(pROC)
+library(glmnet)
+library(rpart)
+library(rpart.plot)
+library(xgboost)
+library(splines)
+library(knitr)
+
+raw_data <- read.csv("exam_data.csv", stringsAsFactors = FALSE)
+dict     <- read.csv("exam_boxes_dictionary.csv", stringsAsFactors = FALSE)
+
+raw_data <- raw_data %>%
+  mutate(naf_division = factor(naf_division),
+         naf_group    = factor(naf_group),
+         legal_form   = factor(legal_form))
+
+# Sanity checks used later: no missing values, total assets always positive
+stopifnot(!anyNA(raw_data), all(raw_data$EE > 0))
+
+raw_data %>%
+  group_by(cohort) %>%
+  summarise(firms = n(), failures = sum(Y), failure_rate_pct = round(100 * mean(Y), 1)) %>%
+  kable(caption = "Firms and failures by cohort")
+
+# AUC with a fixed direction: a higher score means a higher risk of failure
+auc_of <- function(y, score) as.numeric(auc(roc(y, score, direction = "<", quiet = TRUE)))
+```
+
+## Part 1: From accounts data to ratios
+
+### 1.1 The 5 amounts and 14 ratios
+
+```{r}
+compute_ratios <- function(df) {
+  gross_tang <- df$AN + df$AP + df$AR + df$AT + df$AV + df$AX
+  depr_tang  <- df$AO + df$AQ + df$AS + df$AU + df$AW + df$AY
+
+  df %>%
+    mutate(
+      turnover     = FL,
+      gross_margin = FL - (FS + FT + FU + FV),
+      ebe          = FL + FM + FN + FO - FS - FT - FU - FV - FW - FX - FY - FZ,
+      ebit         = GG,
+      net_income   = HN,
+      wcr          = (CJ - CK) - (CF - CG) - (CD - CE) - (DW + DX + DY + DZ + EA + EB),
+      caf          = GW - FP + GA + GB + GC + GD - GM + GQ + HA - HE - HJ - HK,
+
+      debt_to_equity     = 100 * (DS + DT + DU + DV) / (DL + DO),
+      liquidity          = 100 * (CJ - CK - CH + CI) / (DW + DX + DY + DZ + EA + EH),
+      asset_newness      = 100 * (gross_tang - depr_tang) / gross_tang,
+      equity_share       = 100 * (DL + DO) / EE,
+      wcr_pct_turnover   = 100 * wcr / FL,
+      wcr_days           = 360 * wcr / FL,
+      interest_cover     = 100 * GU / ebe,
+      caf_pct_turnover   = 100 * caf / (FL + FO),
+      repayment_capacity = (DS + DT + DU + DV - EH) / caf,
+      ebe_margin         = 100 * ebe / (FL + FO),
+      pretax_margin      = 100 * GW / (FL + FO),
+      inventory_days     = 360 * (BL + BN + BP + BR + BT) / FL,
+      customer_days      = 360 * BX / (1.2 * FL),
+      supplier_days      = 360 * DX / (1.2 * (FS + FU + FW))
+    )
+}
+
+data_ratios <- compute_ratios(raw_data)
+
+# Check values from Table 3 of the handout
+table3 <- tribble(
+  ~metric,              ~F00001,    ~F00013,   ~F04051,
+  "turnover",          1878367.00, 245275.00, 6805401.00,
+  "gross_margin",       836944.00, 245275.00, 4582562.00,
+  "ebe",                 61683.00,  -6228.00,  161053.00,
+  "ebit",               102175.00,  -3069.00,  141262.00,
+  "net_income",          73700.00,   2855.00,  138455.00,
+  "debt_to_equity",         35.18,  -2738.28,     115.75,
+  "liquidity",             139.80,    161.80,     113.98,
+  "asset_newness",          24.27,     19.26,      68.73,
+  "equity_share",           28.68,     -1.74,      24.30,
+  "wcr_pct_turnover",       -2.67,     -4.00,      10.26,
+  "interest_cover",          0.49,     -6.36,      10.77,
+  "caf_pct_turnover",        1.80,     -2.72,       2.36,
+  "repayment_capacity",      1.56,     -3.95,       2.75,
+  "ebe_margin",              3.28,     -2.54,       2.36,
+  "pretax_margin",           5.43,     -1.41,       1.82,
+  "wcr_days",               -9.61,    -14.39,      36.95,
+  "inventory_days",         21.15,     26.77,      51.96,
+  "customer_days",          14.01,      4.10,      43.02,
+  "supplier_days",          26.52,     51.55,      62.81
+)
+check_ids <- c("F00001", "F00013", "F04051")
+
+check_table <- data_ratios %>%
+  filter(id %in% check_ids) %>%
+  select(id, all_of(table3$metric)) %>%
+  pivot_longer(-id, names_to = "metric", values_to = "value") %>%
+  mutate(value = round(value, 2)) %>%
+  pivot_wider(names_from = id, values_from = value) %>%
+  select(metric, all_of(check_ids))
+
+max_abs_diff <- max(abs(as.matrix(check_table[, check_ids]) -
+                        as.matrix(table3[match(check_table$metric, table3$metric), check_ids])))
+
+kable(check_table, caption = "Computed values for the three check companies")
+cat("Largest absolute difference with Table 3:", max_abs_diff, "\n")
+```
+
+I compute the 5 accounting amounts (plus WCR and CAF) and the 14 financial ratios, and compare them against the three check companies in Table 3. I do this to make sure my accounting formulas have no coding bugs before starting the analysis. I conclude that all 19 metrics match Table 3 exactly (the maximum absolute difference is 0).
+
+### 1.2 Exploratory analysis on the training set
+
+```{r}
+ratio_names <- c("debt_to_equity", "liquidity", "asset_newness", "equity_share",
+                 "wcr_pct_turnover", "wcr_days", "interest_cover", "caf_pct_turnover",
+                 "repayment_capacity", "ebe_margin", "pretax_margin",
+                 "inventory_days", "customer_days", "supplier_days")
+
+train_raw <- data_ratios %>% filter(cohort == 2021)
+
+ratios_long <- train_raw %>%
+  select(Y, all_of(ratio_names)) %>%
+  pivot_longer(-Y, names_to = "ratio", values_to = "val") %>%
+  filter(is.finite(val))
+
+ratios_long %>%
+  mutate(group = ifelse(Y == 1, "failed", "healthy")) %>%
+  group_by(ratio, group) %>%
+  summarise(q25 = quantile(val, 0.25), median = median(val), q75 = quantile(val, 0.75),
+            .groups = "drop") %>%
+  pivot_wider(names_from = group, values_from = c(q25, median, q75)) %>%
+  select(ratio, q25_healthy, median_healthy, q75_healthy, q25_failed, median_failed, q75_failed) %>%
+  mutate(across(-ratio, ~ round(.x, 2))) %>%
+  kable(caption = "Quartiles of each ratio, healthy vs failed (2021, finite values only)")
+```
+
+```{r}
+#| fig.height: 8
+ratios_long %>%
+  group_by(ratio) %>%
+  filter(val >= quantile(val, 0.05), val <= quantile(val, 0.95)) %>%
+  ungroup() %>%
+  ggplot(aes(x = factor(Y, labels = c("Healthy", "Failed")), y = val, fill = factor(Y))) +
+  geom_boxplot(outlier.shape = NA, alpha = 0.7) +
+  facet_wrap(~ ratio, scales = "free_y", ncol = 4) +
+  labs(title = "Ratio distributions by status (values between the 5th and 95th percentiles)",
+       x = NULL, y = NULL) +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+```{r}
+#| fig.height: 8
+base_rate <- mean(train_raw$Y)
+
+decile_df <- ratios_long %>%
+  group_by(ratio) %>%
+  mutate(decile = ntile(val, 10)) %>%
+  group_by(ratio, decile) %>%
+  summarise(failure_rate = mean(Y), upper = max(val), .groups = "drop")
+
+ggplot(decile_df, aes(x = factor(decile), y = failure_rate, group = 1)) +
+  geom_hline(yintercept = base_rate, linetype = "dashed", colour = "grey50") +
+  geom_line(colour = "steelblue", linewidth = 0.8) +
+  geom_point(colour = "darkblue", size = 1.8) +
+  facet_wrap(~ ratio, ncol = 4) +
+  scale_y_continuous(labels = scales::percent_format()) +
+  labs(title = "Failure rate by decile of each ratio (2021); dashed line = average failure rate",
+       x = "Decile (1 = lowest values)", y = "Failure rate") +
+  theme_minimal()
+
+commented <- c("equity_share", "liquidity", "caf_pct_turnover", "supplier_days",
+               "debt_to_equity", "repayment_capacity", "interest_cover")
+
+decile_df %>%
+  filter(ratio %in% commented) %>%
+  mutate(cell = sprintf("%.0f%% (<= %.1f)", 100 * failure_rate, upper)) %>%
+  select(ratio, decile, cell) %>%
+  pivot_wider(names_from = decile, values_from = cell) %>%
+  kable(caption = "Failure rate by decile (upper bound of the decile in brackets)")
+```
+
+I compute quartiles by status, plot boxplots trimmed to the 5th–95th percentiles, and plot failure rates by decile on the 2021 training set. I do this to see which ratios separate healthy from failing firms and whether the risk relationships are linear, non-linear, or non-monotone. I conclude that `equity_share` (51% failure in decile 1 vs 7% in decile 10) and `liquidity` (42% vs 9%) decrease risk smoothly with no sharp jump at 20% or 100%; profitability ratios (`caf_pct_turnover`, `ebe_margin`, `pretax_margin`) concentrate risk in deciles 1–2 where cash flow is negative; `debt_to_equity`, `repayment_capacity`, and `interest_cover` are U-shaped because negative denominators send distressed firms to decile 1; `supplier_days` is flat (21%–26%); `asset_newness` is riskier in decile 10 (33% vs 24%, likely young firms); and `wcr_days` is identical to `wcr_pct_turnover` ($\times 3.6$).
+
+### 1.3 Negative denominators and divisions by zero
+
+```{r}
+denom_diag <- train_raw %>%
+  mutate(neg_equity     = DL + DO <= 0,
+         neg_ebe        = ebe <= 0,
+         neg_caf        = caf <= 0,
+         zero_turnover  = FL <= 0,
+         zero_purchases = FS + FU + FW <= 0,
+         any_issue      = neg_equity | neg_ebe | neg_caf | zero_turnover | zero_purchases)
+
+rate_or_na <- function(y) if (length(y) == 0) NA_real_ else round(100 * mean(y), 2)
+
+tibble(group = c("All training firms",
+                 "Equity <= 0 (debt_to_equity)",
+                 "EBE <= 0 (interest_cover)",
+                 "CAF <= 0 (repayment_capacity)",
+                 "Turnover <= 0 (all '/ FL' ratios)",
+                 "Purchases <= 0 (supplier_days)",
+                 "At least one of these",
+                 "None of these")) %>%
+  mutate(
+    firms = c(nrow(denom_diag), sum(denom_diag$neg_equity), sum(denom_diag$neg_ebe),
+              sum(denom_diag$neg_caf), sum(denom_diag$zero_turnover),
+              sum(denom_diag$zero_purchases), sum(denom_diag$any_issue),
+              sum(!denom_diag$any_issue)),
+    failure_rate_pct = c(rate_or_na(denom_diag$Y),
+                         rate_or_na(denom_diag$Y[denom_diag$neg_equity]),
+                         rate_or_na(denom_diag$Y[denom_diag$neg_ebe]),
+                         rate_or_na(denom_diag$Y[denom_diag$neg_caf]),
+                         rate_or_na(denom_diag$Y[denom_diag$zero_turnover]),
+                         rate_or_na(denom_diag$Y[denom_diag$zero_purchases]),
+                         rate_or_na(denom_diag$Y[denom_diag$any_issue]),
+                         rate_or_na(denom_diag$Y[!denom_diag$any_issue]))
+  ) %>%
+  kable(caption = "Problematic denominators in the 2021 training set")
+
+tibble(ratio = ratio_names,
+       non_finite = map_int(ratio_names, ~ sum(!is.finite(train_raw[[.x]])))) %>%
+  filter(non_finite > 0) %>%
+  kable(caption = "Ratios with Inf or NaN values (division by zero), 2021")
+```
+
+I count the firms with negative or zero denominators (equity, EBE, CAF, turnover, purchases), check their failure rates, and count `Inf`/`NaN` values. I do this because while a negative numerator keeps the right ranking (-15% is worse than -2%), a negative denominator flips the sign of the ratio and ranks distressed firms (like F00013 at -2738% `debt_to_equity`) below debt-free firms at 0%. I conclude that I cannot drop the 1,115 affected firms (27.6% of the sample) because they fail much more often (38.2% vs 17.8%); instead, in Section 2.3 I set `debt_to_equity` to `+Inf` when equity is negative, and `interest_cover` / `repayment_capacity` to `+Inf` when charges or debt are positive (0 otherwise), all capped at `q99`, and impute `NaN` values to the median.
+
+### 1.4 Three ratios of my own
+
+```{r}
+data_ratios <- data_ratios %>%
+  mutate(cash_to_assets      = 100 * (CF - CG + CD - CE) / EE,   # cash + marketable securities
+         tax_social_to_assets = 100 * DY / EE,                    # tax and social security liabilities
+         fin_debt_to_assets   = 100 * (DS + DT + DU + DV) / EE)   # financial debt incl. overdrafts
+
+custom_ratios <- c("cash_to_assets", "tax_social_to_assets", "fin_debt_to_assets")
+all_ratios    <- c(ratio_names, custom_ratios)
+```
+
+I create three new ratios divided by total assets (`EE`): `cash_to_assets`, `tax_social_to_assets`, and `fin_debt_to_assets`. I do this to avoid negative denominators (since `EE > 0` always) while capturing the cash buffer (before overdrafts `EH`), the weight of tax and social security liabilities `DY`, and financial leverage relative to size. I conclude in Part 2 that these ratios have no missing values and that two of them are among the strongest predictors in the dataset.
+
+## Part 2: Baseline
+
+### 2.1 AUC of each raw ratio
+
+```{r}
+train_raw <- data_ratios %>% filter(cohort == 2021)
+
+univariate_auc <- map_dfr(all_ratios, function(r) {
+  sub <- train_raw %>% filter(is.finite(.data[[r]]))
+  a <- auc_of(sub$Y, sub[[r]])
+  tibble(ratio = r, n = nrow(sub), raw_auc = a, auc = max(a, 1 - a),
+         direction = ifelse(a < 0.5, "low value = risk", "high value = risk"))
+}) %>%
+  arrange(desc(auc))
+
+univariate_auc %>%
+  mutate(across(c(raw_auc, auc), ~ round(.x, 4))) %>%
+  kable(caption = "Univariate AUC of the raw ratios, 2021 (auc = max(AUC, 1 - AUC))")
+```
+
+I compute the univariate AUC (and $\max(\text{AUC}, 1 - \text{AUC})$) of all 17 raw ratios on finite values in the 2021 training set. I do this to rank the standalone predictive power of each ratio before any cleaning. I conclude that the top 5 INPI ratios are `equity_share` (0.712), `liquidity` (0.676), `caf_pct_turnover` (0.656), `pretax_margin` (0.656), and `ebe_margin` (0.655), that my custom ratios rank 2nd (`cash_to_assets`, 0.707) and 4th (`tax_social_to_assets`, 0.665), and that the U-shaped ratios score poorly (0.54–0.56) due to the sign flip.
+
+### 2.2 Raw ratio AUC vs univariate logistic regression AUC
+
+```{r}
+map_dfr(c("equity_share", "ebe_margin"), function(r) {
+  sub <- train_raw %>% filter(is.finite(.data[[r]]))
+  fit <- glm(reformulate(r, response = "Y"), data = sub, family = binomial)
+  tibble(ratio = r,
+         auc_raw_ratio = auc_of(sub$Y, sub[[r]]),
+         min_value = min(sub[[r]]),
+         slope = coef(fit)[[2]],
+         auc_logistic = auc_of(sub$Y, predict(fit, type = "response")),
+         auc_raw_flipped = max(auc_raw_ratio, 1 - auc_raw_ratio))
+}) %>%
+  mutate(across(-ratio, ~ signif(.x, 6))) %>%
+  kable(caption = "Same firms, raw ratio as score vs logistic probability as score")
+```
+
+I compare the raw ratio AUC with the univariate logistic regression AUC for `equity_share` and `ebe_margin`. I do this because the logistic function $p = 1/(1 + \exp(-(a + bx)))$ is strictly monotone, so it keeps the exact same ranking if $b > 0$ ($\text{AUC}_{\text{logit}} = \text{AUC}_{\text{raw}}$) and reverses it if $b < 0$ ($\text{AUC}_{\text{logit}} = 1 - \text{AUC}_{\text{raw}}$). I conclude that `equity_share` gets a negative slope and flips to 0.711791 as expected, whereas extreme outliers in `ebe_margin` (-271,186%) pull its slope above zero ($b > 0$) and leave its logistic AUC inverted at 0.345—showing why I must winsorise outliers first.
+
+### 2.3 Extreme values, without leakage
+
+```{r}
+# Negative denominators mean distress: set the ratio to +Inf before winsorising
+flag_distress <- function(df) {
+  df %>%
+    mutate(
+      debt_to_equity     = ifelse(DL + DO <= 0, Inf, debt_to_equity),
+      interest_cover     = ifelse(ebe <= 0, ifelse(GU > 0, Inf, 0), interest_cover),
+      repayment_capacity = ifelse(caf <= 0, ifelse(DS + DT + DU + DV - EH > 0, Inf, 0),
+                                  repayment_capacity)
+    )
+}
+
+# Learn q01, q99 and the median on the training set only
+preprocess_fit <- function(train_df, ratio_cols) {
+  df <- flag_distress(train_df)
+  map_dfr(ratio_cols, function(col) {
+    v <- df[[col]][is.finite(df[[col]])]
+    tibble(ratio = col, q01 = quantile(v, 0.01), q99 = quantile(v, 0.99), med = median(v))
+  })
+}
+
+# Apply those fixed values to any data set
+preprocess_apply <- function(df, params) {
+  out <- flag_distress(df)
+  for (i in seq_len(nrow(params))) {
+    col <- params$ratio[i]
+    v <- out[[col]]
+    v[is.infinite(v) & v > 0] <- params$q99[i]
+    v[is.infinite(v) & v < 0] <- params$q01[i]
+    v[is.na(v)]               <- params$med[i]
+    out[[col]] <- pmin(pmax(v, params$q01[i]), params$q99[i])
+  }
+  out
+}
+
+prep_params <- preprocess_fit(data_ratios %>% filter(cohort == 2021), all_ratios)
+train_clean <- preprocess_apply(data_ratios %>% filter(cohort == 2021), prep_params)
+test_clean  <- preprocess_apply(data_ratios %>% filter(cohort == 2022), prep_params)
+
+# Does the +Inf treatment fix the U-shaped ratios?
+treated <- c("debt_to_equity", "interest_cover", "repayment_capacity")
+map_dfr(treated, function(r) {
+  sub <- train_raw %>% filter(is.finite(.data[[r]]))
+  a_raw <- auc_of(sub$Y, sub[[r]])
+  tibble(ratio = r,
+         auc_raw = round(max(a_raw, 1 - a_raw), 4),
+         auc_after_treatment = round(auc_of(train_clean$Y, train_clean[[r]]), 4),
+         firms_at_q99 = sum(train_clean[[r]] == prep_params$q99[prep_params$ratio == r]))
+}) %>%
+  kable(caption = "Univariate AUC before and after the treatment of negative denominators (2021)")
+
+# Firms with EBE <= 0 but no financial charges get interest_cover = 0 (the best value)
+train_raw %>%
+  filter(ebe <= 0, GU == 0) %>%
+  summarise(firms = n(), failure_rate = round(mean(Y), 3)) %>%
+  kable(caption = "Firms with EBE <= 0 and no financial charges (2021)")
+```
+
+I flag negative denominators as `+Inf` (or 0 if charges/debt are zero), compute `q01`, `q99`, and the median on the 2021 training set only, and apply those fixed bounds to winsorise and impute both cohorts. I do this to fix the sign-flip problem and cap extreme values without leaking any information from the 2022 test set. I conclude that this boosts the AUCs of `debt_to_equity` (0.539 to 0.685), `interest_cover` (0.538 to 0.645), and `repayment_capacity` (0.561 to 0.645), with the main limits being that many firms are tied at `q99` and 230 firms with `ebe <= 0` and `GU == 0` get `interest_cover = 0` despite a 24.3% failure rate.
+
+### 2.4 Baseline logistic regression
+
+```{r}
+# The same 10 folds are reused for every cross-validation in Parts 2-5
+set.seed(2026)
+K <- 10
+foldid <- sample(rep(1:K, length.out = nrow(train_clean)))
+
+# Mean out-of-fold AUC of a logistic regression on the training set
+cv_auc_glm <- function(formula, data, foldid) {
+  map_dbl(sort(unique(foldid)), function(k) {
+    fit <- glm(formula, data = data[foldid != k, ], family = binomial)
+    auc_of(data$Y[foldid == k], predict(fit, newdata = data[foldid == k, ], type = "response"))
+  }) %>% mean()
+}
+
+top5_inpi <- univariate_auc %>% filter(ratio %in% ratio_names) %>% slice(1:5) %>% pull(ratio)
+my5       <- c("equity_share", "caf_pct_turnover", "liquidity", "supplier_days", "wcr_days")
+
+candidates <- list(
+  "My 5 INPI ratios"       = my5,
+  "My 5 + own ratios (8)"  = c(my5, custom_ratios),
+  "Top-5 INPI ratios"      = top5_inpi,
+  "Top-5 + own ratios (8)" = c(top5_inpi, custom_ratios)
+)
+
+baseline_choice <- imap_dfr(candidates, function(vars, name) {
+  f   <- reformulate(vars, response = "Y")
+  fit <- glm(f, data = train_clean, family = binomial)
+  tibble(set = name,
+         variables = paste(vars, collapse = ", "),
+         train_auc = auc_of(train_clean$Y, predict(fit, type = "response")),
+         cv_auc    = cv_auc_glm(f, train_clean, foldid))
+})
+
+baseline_choice %>%
+  mutate(across(ends_with("auc"), ~ round(.x, 4))) %>%
+  kable(caption = "Candidate baselines, compared on the 10-fold CV AUC of 2021 only")
+
+# Choice made on the training set only
+best_set       <- baseline_choice$set[which.max(baseline_choice$cv_auc)]
+vars_baseline  <- candidates[[best_set]]
+baseline_model <- glm(reformulate(vars_baseline, response = "Y"), data = train_clean, family = binomial)
+
+auc_tr_base <- auc_of(train_clean$Y, predict(baseline_model, type = "response"))
+auc_te_base <- auc_of(test_clean$Y, predict(baseline_model, newdata = test_clean, type = "response"))
+cv_base     <- max(baseline_choice$cv_auc)
+
+cat("Baseline kept:", best_set, "\n")
+cat(sprintf("Train AUC %.4f | 10-fold CV AUC %.4f | Test AUC %.4f\n", auc_tr_base, cv_base, auc_te_base))
+```
+
+I compare four candidate subsets of ratios in a logistic regression using 10-fold cross-validation on the 2021 training set. I do this to select my baseline using only 2021 out-of-fold performance and see if combining different financial dimensions beats picking the 5 best univariate ratios. I conclude that "My 5 + own ratios (8)" is the best baseline (CV AUC 0.7735, test AUC 0.7504), because "Top-5 INPI" includes three redundant profitability ratios and my 3 custom ratios add +2.4 points of CV AUC.
+
+## Part 3: Lasso
+
+### 3.1 `cv.glmnet`
+
+```{r}
+#| fig.height: 5
+rhs_formula <- as.formula(paste("~", paste(c(all_ratios, "age", "naf_division", "naf_group", "legal_form"),
+                                           collapse = " + ")))
+
+combined_clean <- bind_rows(train_clean, test_clean)
+X_all <- model.matrix(rhs_formula, data = combined_clean)[, -1]
+stopifnot(nrow(X_all) == nrow(combined_clean))   # model.matrix would silently drop rows with NA
+
+X_train <- X_all[combined_clean$cohort == 2021, ]
+y_train <- train_clean$Y
+X_test  <- X_all[combined_clean$cohort == 2022, ]
+y_test  <- test_clean$Y
+
+cv_lasso <- cv.glmnet(X_train, y_train, family = "binomial", alpha = 1,
+                      type.measure = "auc", foldid = foldid)
+
+par(mfrow = c(1, 2))
+plot(cv_lasso$glmnet.fit, xvar = "lambda")
+abline(v = log(c(cv_lasso$lambda.min, cv_lasso$lambda.1se)), lty = 2, col = c("red", "blue"))
+title("Lasso path", line = 2.5)
+plot(cv_lasso)
+title("10-fold CV AUC", line = 2.5)
+par(mfrow = c(1, 1))
+
+kept_vars <- function(s) {
+  cf <- coef(cv_lasso, s = s)
+  setdiff(rownames(cf)[cf[, 1] != 0], "(Intercept)")
+}
+kept_min <- kept_vars("lambda.min")
+kept_1se <- kept_vars("lambda.1se")
+
+cat(sprintf("lambda.min = %.6f, %d of %d variables kept\n", cv_lasso$lambda.min, length(kept_min), ncol(X_train)))
+cat(sprintf("lambda.1se = %.6f, %d variables kept\n", cv_lasso$lambda.1se, length(kept_1se)))
+
+coef_1se <- coef(cv_lasso, s = "lambda.1se")
+tibble(variable = rownames(coef_1se), coefficient = round(coef_1se[, 1], 5)) %>%
+  filter(coefficient != 0) %>%
+  kable(caption = "Coefficients at lambda.1se")
+```
+
+I build the 29-column design matrix (all 17 ratios, age, and sector/legal form dummies) and run a 10-fold CV Lasso logistic regression (`cv.glmnet`). I do this to select variables automatically across all candidate features and compare the best penalty (`lambda.min`) with the simpler 1-SE penalty (`lambda.1se`). I conclude that `lambda.min = 0.002426` keeps 22 variables (CV AUC 0.7885), while `lambda.1se = 0.027247` keeps a compact set of 8 variables (`equity_share`, `interest_cover`, `repayment_capacity`, my 3 custom ratios, `age`, and `naf_division42`, CV AUC 0.7807).
+
+### 3.2 By hand: hold-out vs K-fold
+
+```{r}
+lambda_grid <- cv_lasso$lambda
+
+# Hold-out: 80% fitting part, 20% validation part (reused in Part 4)
+set.seed(2026)
+idx_fit <- sample(seq_len(nrow(X_train)), size = floor(0.8 * nrow(X_train)))
+X_fit <- X_train[idx_fit, ];  y_fit <- y_train[idx_fit]
+X_val <- X_train[-idx_fit, ]; y_val <- y_train[-idx_fit]
+
+fit_holdout <- glmnet(X_fit, y_fit, family = "binomial", alpha = 1, lambda = lambda_grid)
+pred_val    <- predict(fit_holdout, newx = X_val, type = "response")
+auc_holdout <- apply(pred_val, 2, function(p) auc_of(y_val, p))
+best_lambda_holdout <- lambda_grid[which.max(auc_holdout)]
+
+# K-fold: same folds and same lambdas as cv.glmnet
+auc_matrix <- matrix(NA, nrow = K, ncol = length(lambda_grid))
+for (k in 1:K) {
+  fit_k  <- glmnet(X_train[foldid != k, ], y_train[foldid != k], family = "binomial",
+                   alpha = 1, lambda = lambda_grid)
+  pred_k <- predict(fit_k, newx = X_train[foldid == k, ], type = "response")
+  auc_matrix[k, ] <- apply(pred_k, 2, function(p) auc_of(y_train[foldid == k], p))
+}
+mean_cv_auc <- colMeans(auc_matrix)
+best_lambda_kfold <- lambda_grid[which.max(mean_cv_auc)]
+
+tibble(method = c("Hold-out 80/20", "K-fold by hand", "cv.glmnet"),
+       best_lambda = c(best_lambda_holdout, best_lambda_kfold, cv_lasso$lambda.min),
+       position_in_grid = c(which.max(auc_holdout), which.max(mean_cv_auc),
+                            which(lambda_grid == cv_lasso$lambda.min)),
+       best_auc = c(max(auc_holdout), max(mean_cv_auc), max(cv_lasso$cvm))) %>%
+  mutate(best_lambda = signif(best_lambda, 4), best_auc = round(best_auc, 6)) %>%
+  kable(caption = sprintf("Selected lambda (grid of %d values; validation part: %d firms, %d failures)",
+                          length(lambda_grid), length(y_val), sum(y_val)))
+
+tibble(log_lambda = log(lambda_grid), `Hold-out (one 20% split)` = auc_holdout,
+       `10-fold CV (mean)` = mean_cv_auc) %>%
+  pivot_longer(-log_lambda, names_to = "method", values_to = "auc") %>%
+  ggplot(aes(log_lambda, auc, colour = method)) +
+  geom_line(linewidth = 0.9) +
+  geom_vline(xintercept = log(c(best_lambda_holdout, best_lambda_kfold)), linetype = "dashed",
+             colour = c("#d62728", "#1f77b4")) +
+  labs(title = "Validation AUC along the lambda grid", x = "log(lambda)", y = "AUC", colour = NULL) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+# How stable is the hold-out choice? Repeat the 80/20 split with 30 different seeds
+holdout_lambdas <- map_dbl(1:30, function(s) {
+  set.seed(s)
+  i <- sample(nrow(X_train), floor(0.8 * nrow(X_train)))
+  f <- glmnet(X_train[i, ], y_train[i], family = "binomial", alpha = 1, lambda = lambda_grid)
+  p <- predict(f, newx = X_train[-i, ], type = "response")
+  lambda_grid[which.max(apply(p, 2, function(q) auc_of(y_train[-i], q)))]
+})
+summary(holdout_lambdas)
+```
+
+I manually code an 80/20 hold-out split and a 10-fold CV loop over the lambda grid, and repeat the 80/20 split across 30 random seeds. I do this to check my manual K-fold loop against `cv.glmnet` and test the stability of a single hold-out split. I conclude that K-fold CV is much more reliable: it gives the exact same `lambda.min` as `cv.glmnet` (0.002426), whereas the 80/20 split (only 810 validation firms) picks the smallest lambda at the edge of the grid (0.000197) and jumps between 0.0002 and 0.048 across the 30 seeds.
+
+### 3.3 Variables kept and testing set AUC
+
+```{r}
+pred_lmin_tr <- predict(cv_lasso, newx = X_train, s = "lambda.min", type = "response")[, 1]
+pred_lmin_te <- predict(cv_lasso, newx = X_test,  s = "lambda.min", type = "response")[, 1]
+pred_l1se_tr <- predict(cv_lasso, newx = X_train, s = "lambda.1se", type = "response")[, 1]
+pred_l1se_te <- predict(cv_lasso, newx = X_test,  s = "lambda.1se", type = "response")[, 1]
+
+auc_tr_lmin <- auc_of(y_train, pred_lmin_tr); auc_te_lmin <- auc_of(y_test, pred_lmin_te)
+auc_tr_l1se <- auc_of(y_train, pred_l1se_tr); auc_te_l1se <- auc_of(y_test, pred_l1se_te)
+cv_lmin <- cv_lasso$cvm[cv_lasso$index["min", 1]]
+cv_l1se <- cv_lasso$cvm[cv_lasso$index["1se", 1]]
+
+tibble(model = c("Baseline", "Lasso lambda.min", "Lasso lambda.1se"),
+       n_variables = c(length(vars_baseline), length(kept_min), length(kept_1se)),
+       train_auc = c(auc_tr_base, auc_tr_lmin, auc_tr_l1se),
+       cv_auc    = c(cv_base, cv_lmin, cv_l1se),
+       test_auc  = c(auc_te_base, auc_te_lmin, auc_te_l1se)) %>%
+  mutate(across(ends_with("auc"), ~ round(.x, 4))) %>%
+  kable(caption = "Baseline vs Lasso")
+
+all_vars <- union(vars_baseline, union(kept_min, kept_1se))
+tibble(variable = all_vars,
+       baseline = ifelse(all_vars %in% vars_baseline, "x", ""),
+       lasso_min = ifelse(all_vars %in% kept_min, "x", ""),
+       lasso_1se = ifelse(all_vars %in% kept_1se, "x", "")) %>%
+  kable(caption = "Variables used by each model")
+
+cat("Columns dropped at lambda.min:", paste(setdiff(colnames(X_train), kept_min), collapse = ", "), "\n")
+```
+
+I compare the variables kept by the baseline, `lambda.min`, and `lambda.1se`, and evaluate all three on the 2022 test set. I do this to see how Lasso handles correlated ratios and whether it beats the baseline out-of-time. I conclude that both Lasso models beat the baseline on test (`0.7696` for `lambda.min` and `0.7622` for `lambda.1se` vs `0.7504`), though collinearity makes `lambda.min` drop `equity_share`, `debt_to_equity`, `ebe_margin`, and `pretax_margin` while keeping both `wcr_days` and `wcr_pct_turnover` (correlation 1). Compared with my baseline, `lambda.1se` drops `caf_pct_turnover`, `liquidity`, `supplier_days` and `wcr_days`, and keeps `equity_share` and my 3 custom ratios.
+
+## Part 4: Trees and gradient boosting
+
+### 4.1 A shallow and a deep tree
+
+```{r}
+#| fig.height: 6
+tree_vars <- c(all_ratios, "age", "naf_division", "naf_group", "legal_form")
+tree_form <- reformulate(tree_vars, response = "factor(Y)")
+
+tree_shallow <- rpart(tree_form, data = train_clean, method = "class",
+                      control = rpart.control(cp = 0.01, maxdepth = 3, minbucket = 50))
+tree_deep    <- rpart(tree_form, data = train_clean, method = "class",
+                      control = rpart.control(cp = 0.001, maxdepth = 12, minsplit = 20, minbucket = 7))
+
+# Label of each node: probability of failure and number of firms
+node_label <- function(x, labs, digits, varlen) {
+  sprintf("P(fail) = %.2f\nn = %d", x$frame$yval2[, 5], x$frame$n)
+}
+
+rpart.plot(tree_shallow, type = 4, extra = 0, node.fun = node_label, under = FALSE,
+           fallen.leaves = TRUE, box.palette = "BuOr", varlen = 0, faclen = 0, cex = 0.9,
+           main = "Shallow tree (maxdepth = 3, cp = 0.01, minbucket = 50)")
+```
+
+```{r}
+#| fig.height: 7
+rpart.plot(tree_deep, type = 0, extra = 0, box.palette = "BuOr", branch.col = "grey40",
+           main = sprintf("Deep tree (maxdepth = 12, cp = 0.001): %d leaves, too many to label",
+                          sum(tree_deep$frame$var == "<leaf>")))
+
+leaf_sizes <- tree_deep$frame$n[tree_deep$frame$var == "<leaf>"]
+cat("Deep tree:", length(leaf_sizes), "leaves; firms per leaf: min", min(leaf_sizes),
+    ", median", median(leaf_sizes), ", max", max(leaf_sizes), "\n")
+```
+
+```{r}
+#| fig.width: 7
+#| fig.height: 6
+roc_df <- function(y, score, label) {
+  r <- roc(y, score, direction = "<", quiet = TRUE)
+  tibble(fpr = 1 - r$specificities, tpr = r$sensitivities, model = label) %>% arrange(fpr, tpr)
+}
+
+p_shallow_tr <- predict(tree_shallow, newdata = train_clean, type = "prob")[, "1"]
+p_shallow_te <- predict(tree_shallow, newdata = test_clean,  type = "prob")[, "1"]
+p_deep_tr    <- predict(tree_deep,    newdata = train_clean, type = "prob")[, "1"]
+p_deep_te    <- predict(tree_deep,    newdata = test_clean,  type = "prob")[, "1"]
+
+auc_tr_shallow <- auc_of(y_train, p_shallow_tr); auc_te_shallow <- auc_of(y_test, p_shallow_te)
+auc_tr_deep    <- auc_of(y_train, p_deep_tr);    auc_te_deep    <- auc_of(y_test, p_deep_te)
+
+bind_rows(roc_df(y_test, p_shallow_te, sprintf("Shallow tree (test AUC %.4f)", auc_te_shallow)),
+          roc_df(y_test, p_deep_te,    sprintf("Deep tree (test AUC %.4f)",    auc_te_deep))) %>%
+  ggplot(aes(fpr, tpr, colour = model)) +
+  geom_abline(linetype = "dotted", colour = "grey50") +
+  geom_line(linewidth = 1) +
+  geom_point(data = ~ filter(.x, grepl("Shallow", model)), size = 2) +
+  coord_equal() +
+  labs(title = "ROC curves of the two trees, 2022 testing set",
+       x = "False positive rate", y = "True positive rate", colour = NULL) +
+  theme_minimal() +
+  theme(legend.position = "bottom", legend.direction = "vertical")
+
+tibble(tree = c("Shallow", "Deep"),
+       leaves = c(sum(tree_shallow$frame$var == "<leaf>"), sum(tree_deep$frame$var == "<leaf>")),
+       train_auc = c(auc_tr_shallow, auc_tr_deep),
+       test_auc = c(auc_te_shallow, auc_te_deep)) %>%
+  mutate(across(ends_with("auc"), ~ round(.x, 4))) %>%
+  kable(caption = "Single trees")
+```
+
+I fit a shallow tree (`maxdepth = 3`, 4 leaves) and a deep tree (`maxdepth = 12`, 120 leaves) on the 2021 data and plot their structures and 2022 ROC curves. I do this to show the trade-off between a readable tree and a granular tree. I conclude that neither beats logistic regression: the shallow tree is easy to read (`cash_to_assets`, `tax_social_to_assets`, `equity_share`) but only gives 4 distinct scores (4 straight ROC segments, test AUC 0.6659), while the deep tree heavily overfits (train AUC 0.8927 vs test AUC 0.7153).
+
+### 4.2 Boosting: learning curves on the validation part
+
+```{r}
+#| fig.height: 5
+dfit <- xgb.DMatrix(X_fit, label = y_fit)
+dval <- xgb.DMatrix(X_val, label = y_val)
+
+# xgboost >= 3.0 renamed 'watchlist' to 'evals'
+xgb_train <- function(params, data, nrounds, evals = NULL) {
+  args <- list(params = params, data = data, nrounds = nrounds, verbose = 0)
+  if (!is.null(evals)) {
+    if (packageVersion("xgboost") >= "3.0.0") args$evals <- evals else args$watchlist <- evals
+  }
+  do.call(xgb.train, args)
+}
+eval_log <- function(m) {
+  l <- m$evaluation_log
+  if (is.null(l)) l <- attr(m, "evaluation_log")
+  as.data.frame(l)
+}
+
+xgb_params <- function(eta, max_depth, min_child_weight) {
+  list(objective = "binary:logistic", eval_metric = "auc", eta = eta, max_depth = max_depth,
+       min_child_weight = min_child_weight, subsample = 0.8, colsample_bytree = 0.8)
+}
+
+grid_params <- expand.grid(eta = c(0.01, 0.05, 0.10, 0.25), max_depth = c(1, 3, 6),
+                           min_child_weight = c(1, 15))
+
+learning_curves <- map_dfr(seq_len(nrow(grid_params)), function(i) {
+  g <- grid_params[i, ]
+  set.seed(2026)
+  m <- xgb_train(xgb_params(g$eta, g$max_depth, g$min_child_weight), dfit, nrounds = 500,
+                 evals = list(fit = dfit, val = dval))
+  l <- eval_log(m)
+  tibble(iter = l$iter, val_auc = l[[grep("val.*auc", names(l), value = TRUE)[1]]],
+         eta = g$eta, max_depth = g$max_depth, min_child_weight = g$min_child_weight)
+})
+
+ggplot(learning_curves, aes(iter, val_auc, colour = factor(eta), linetype = factor(min_child_weight))) +
+  geom_line(linewidth = 0.7) +
+  facet_wrap(~ max_depth, labeller = label_both) +
+  coord_cartesian(ylim = c(0.74, 0.81)) +
+  labs(title = "Validation AUC vs number of trees (fit on 80%, evaluated on the 20% validation part)",
+       x = "Number of trees", y = "Validation AUC", colour = "eta", linetype = "min_child_weight") +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+curve_summary <- learning_curves %>%
+  group_by(max_depth, eta, min_child_weight) %>%
+  summarise(best_val_auc = max(val_auc), best_ntrees = iter[which.max(val_auc)],
+            auc_at_500 = val_auc[iter == max(iter)], .groups = "drop") %>%
+  arrange(max_depth, desc(best_val_auc))
+
+curve_summary %>%
+  mutate(across(c(best_val_auc, auc_at_500), ~ round(.x, 4))) %>%
+  kable(caption = "Peak validation AUC, number of trees at the peak, and AUC after 500 trees")
+```
+
+```{r}
+# Selection on the validation part only.
+# Stumps (depth 1) are studied in 4.4, so for 4.3 I look at trees with interactions (depth > 1).
+# Differences below 0.001 of validation AUC are noise on 810 firms: among configurations within
+# 0.001 of the best one, I keep the simplest (smallest depth).
+cfg_43 <- curve_summary %>%
+  filter(max_depth > 1) %>%
+  filter(best_val_auc >= max(best_val_auc) - 0.001) %>%
+  arrange(max_depth, desc(best_val_auc)) %>%
+  slice(1)
+
+cfg_44 <- curve_summary %>% filter(max_depth == 1) %>% slice_max(best_val_auc, n = 1)
+
+bind_rows(cfg_43 %>% mutate(use = "4.3 (interactions)"), cfg_44 %>% mutate(use = "4.4 (stumps)")) %>%
+  select(use, everything()) %>%
+  mutate(across(c(best_val_auc, auc_at_500), ~ round(.x, 4))) %>%
+  kable(caption = "Parameters selected on the validation part")
+```
+
+I train 24 XGBoost configurations up to 500 trees on the 80% fitting split and plot their AUC curves on the 20% validation split across `eta`, `max_depth`, and `min_child_weight`. I do this to see how learning rate and tree depth control overfitting and to select hyperparameters without touching the 2022 test set. I conclude that higher `eta` and deeper trees peak earlier and overfit faster, whereas `min_child_weight = 15` stabilises deeper trees; I therefore pick `max_depth = 3, eta = 0.05, mcw = 15` (val AUC 0.8032 at 111 trees) for 4.3, and `max_depth = 1, eta = 0.10, mcw = 1` (val AUC 0.8041 at 293 trees) for 4.4.
+
+### 4.3 Number of trees by 10-fold cross-validation
+
+```{r}
+dtrain <- xgb.DMatrix(X_train, label = y_train)
+dtest  <- xgb.DMatrix(X_test,  label = y_test)
+folds_list <- split(seq_len(nrow(X_train)), foldid)   # same folds as the Lasso
+
+params_43 <- xgb_params(cfg_43$eta, cfg_43$max_depth, cfg_43$min_child_weight)
+
+set.seed(2026)
+cv_43 <- xgb.cv(params = params_43, data = dtrain, nrounds = 500, folds = folds_list, verbose = 0)
+log_43 <- eval_log(cv_43)
+mean_col <- grep("test.*auc.*mean", names(log_43), value = TRUE)[1]
+sd_col   <- grep("test.*auc.*std",  names(log_43), value = TRUE)[1]
+ntrees_cv_43  <- which.max(log_43[[mean_col]])
+ntrees_val_43 <- cfg_43$best_ntrees
+
+ggplot(log_43, aes(x = iter, y = .data[[mean_col]])) +
+  geom_ribbon(aes(ymin = .data[[mean_col]] - .data[[sd_col]], ymax = .data[[mean_col]] + .data[[sd_col]]),
+              fill = "steelblue", alpha = 0.2) +
+  geom_line(colour = "steelblue", linewidth = 0.9) +
+  geom_vline(xintercept = c(ntrees_val_43, ntrees_cv_43), linetype = "dashed",
+             colour = c("#d62728", "#1f77b4")) +
+  annotate("text", x = c(ntrees_val_43, ntrees_cv_43), y = 0.76, angle = 90, vjust = c(-0.5, 1.5),
+           label = c(paste(ntrees_val_43, "trees (validation part)"), paste(ntrees_cv_43, "trees (10-fold CV)")),
+           size = 3.3) +
+  labs(title = "10-fold CV AUC (mean +/- 1 sd across folds) vs number of trees",
+       x = "Number of trees", y = "CV AUC") +
+  theme_minimal()
+
+set.seed(2026)
+xgb_43 <- xgb_train(params_43, dtrain, nrounds = ntrees_cv_43)
+pred_43_tr <- predict(xgb_43, dtrain); pred_43_te <- predict(xgb_43, dtest)
+auc_tr_43 <- auc_of(y_train, pred_43_tr); auc_te_43 <- auc_of(y_test, pred_43_te)
+cv_43_auc <- max(log_43[[mean_col]])
+
+cat(sprintf("Trees: %d (validation curve) vs %d (10-fold CV)\n", ntrees_val_43, ntrees_cv_43))
+cat(sprintf("Refit on all of 2021 with %d trees -> Train AUC %.4f | CV AUC %.4f | Test AUC %.4f\n",
+            ntrees_cv_43, auc_tr_43, cv_43_auc, auc_te_43))
+```
+
+I run 10-fold CV (`xgb.cv`) on the 2021 training set for the depth-3 model and refit on all of 2021 with the CV-optimal number of trees. I do this because averaging over 10 folds (trained on 90% of the data) is less noisy than a single 80/20 split. I conclude that 10-fold CV picks 136 trees (vs 111 on the validation split) with a CV AUC of 0.8062, and the refitted model reaches a test AUC of 0.8006.
+
+### 4.4 Boosted stumps
+
+```{r}
+params_44 <- xgb_params(cfg_44$eta, 1, cfg_44$min_child_weight)
+
+set.seed(2026)
+cv_44  <- xgb.cv(params = params_44, data = dtrain, nrounds = 500, folds = folds_list, verbose = 0)
+log_44 <- eval_log(cv_44)
+ntrees_cv_44 <- which.max(log_44[[mean_col]])
+
+set.seed(2026)
+xgb_44 <- xgb_train(params_44, dtrain, nrounds = ntrees_cv_44)
+pred_44_tr <- predict(xgb_44, dtrain); pred_44_te <- predict(xgb_44, dtest)
+auc_tr_44 <- auc_of(y_train, pred_44_tr); auc_te_44 <- auc_of(y_test, pred_44_te)
+cv_44_auc <- max(log_44[[mean_col]])
+
+cat(sprintf("Stumps: eta = %.2f, min_child_weight = %d, %d trees -> Train %.4f | CV %.4f | Test %.4f\n",
+            cfg_44$eta, cfg_44$min_child_weight, ntrees_cv_44, auc_tr_44, cv_44_auc, auc_te_44))
+
+# Where do the gains come from? Each step changes one thing
+tibble(step = c("Baseline -> Lasso lambda.min", "Lasso lambda.min -> Stumps", "Stumps -> Depth-3 boosting"),
+       what_changes = c("more variables, still linear", "free shape for each variable, no interaction",
+                        "interactions between variables"),
+       test_auc_gain = c(auc_te_lmin - auc_te_base, auc_te_44 - auc_te_lmin, auc_te_43 - auc_te_44),
+       cv_auc_gain   = c(cv_lmin - cv_base, cv_44_auc - cv_lmin, cv_43_auc - cv_44_auc)) %>%
+  mutate(across(ends_with("gain"), ~ round(100 * .x, 2))) %>%
+  kable(caption = "Decomposition of the gains (in AUC points)")
+```
+
+```{r}
+#| fig.height: 6
+# Shape of the effect of each ratio in the stumps model (partial dependence on the log-odds scale)
+partial_dependence <- function(model, var, n_grid = 40) {
+  grid <- unique(quantile(X_train[, var], seq(0.01, 0.99, length.out = n_grid)))
+  set.seed(1)
+  base <- X_train[sample(nrow(X_train), 1000), ]
+  tibble(variable = var, x = grid,
+         log_odds = map_dbl(grid, function(g) {
+           b <- base; b[, var] <- g
+           mean(predict(model, xgb.DMatrix(b), outputmargin = TRUE))
+         }))
+}
+
+shape_vars <- c("equity_share", "cash_to_assets", "tax_social_to_assets", "liquidity",
+                "caf_pct_turnover", "debt_to_equity")
+map_dfr(shape_vars, ~ partial_dependence(xgb_44, .x)) %>%
+  ggplot(aes(x, log_odds)) +
+  geom_step(colour = "darkred", linewidth = 0.8) +
+  facet_wrap(~ variable, scales = "free_x", ncol = 3) +
+  labs(title = "Effect of each ratio in the boosted stumps (other variables averaged)",
+       x = "Value of the ratio (after winsorising)", y = "Log-odds of failure") +
+  theme_minimal()
+```
+
+Two ways to improve the logistic regression while keeping it readable:
+
+```{r}
+# (a) Logistic regression with natural splines on the ratios kept by the Lasso at lambda.1se.
+#     ns() takes its knots from the 2021 quantiles; predict() reuses them on 2022.
+spline_ratios  <- intersect(kept_1se, all_ratios)
+spline_formula <- as.formula(paste("Y ~", paste(c(paste0("ns(", spline_ratios, ", df = 3)"),
+                                                  "age", "naf_division"), collapse = " + ")))
+spline_model <- glm(spline_formula, data = train_clean, family = binomial)
+
+pred_spl_tr <- predict(spline_model, type = "response")
+pred_spl_te <- predict(spline_model, newdata = test_clean, type = "response")
+auc_tr_spl  <- auc_of(y_train, pred_spl_tr); auc_te_spl <- auc_of(y_test, pred_spl_te)
+cv_spl      <- cv_auc_glm(spline_formula, train_clean, foldid)
+
+# (b) Boosted stumps forced to be monotone in the ratios with an economically clear direction
+#     (+1: more risk when the ratio increases, -1: less risk, 0: free shape)
+expected_direction <- c(debt_to_equity = 1, liquidity = -1, equity_share = -1, interest_cover = 1,
+                        caf_pct_turnover = -1, repayment_capacity = 1, ebe_margin = -1,
+                        pretax_margin = -1, cash_to_assets = -1, tax_social_to_assets = 1,
+                        fin_debt_to_assets = 1)
+constraints <- map_dbl(colnames(X_train), ~ ifelse(.x %in% names(expected_direction),
+                                                   expected_direction[.x], 0))
+params_mono <- c(params_44, list(monotone_constraints = paste0("(", paste(constraints, collapse = ","), ")")))
+
+set.seed(2026)
+cv_mono  <- xgb.cv(params = params_mono, data = dtrain, nrounds = 500, folds = folds_list, verbose = 0)
+log_mono <- eval_log(cv_mono)
+ntrees_mono <- which.max(log_mono[[mean_col]])
+set.seed(2026)
+xgb_mono <- xgb_train(params_mono, dtrain, nrounds = ntrees_mono)
+pred_mono_tr <- predict(xgb_mono, dtrain); pred_mono_te <- predict(xgb_mono, dtest)
+auc_tr_mono  <- auc_of(y_train, pred_mono_tr); auc_te_mono <- auc_of(y_test, pred_mono_te)
+cv_mono_auc  <- max(log_mono[[mean_col]])
+
+tibble(model = c("Spline logistic (lambda.1se ratios)", "Monotone boosted stumps"),
+       train_auc = c(auc_tr_spl, auc_tr_mono), cv_auc = c(cv_spl, cv_mono_auc),
+       test_auc = c(auc_te_spl, auc_te_mono)) %>%
+  mutate(across(ends_with("auc"), ~ round(.x, 4))) %>%
+  kable(caption = "Readable alternatives")
+```
+
+I tune boosted stumps (`max_depth = 1`, 394 trees by CV), plot their log-odds partial dependence shapes, and fit two readable alternatives: a spline logistic regression (`df = 3` on the `lambda.1se` ratios) and monotone boosted stumps. I do this to separate the gain of non-linear shapes from the gain of interactions, and to capture those non-linearities in an auditable way. I conclude that non-linear shapes bring nearly two-thirds of the gain beyond Lasso (+1.97 test AUC points vs +1.13 from interactions, with stumps reaching 0.7893), and both readable models keep most of this gain (`0.7868` for monotone stumps and `0.7772` for spline logistic).
+
+## Part 5: Final comparison
+
+```{r}
+#| fig.width: 8
+#| fig.height: 7
+final_models <- list(
+  "Baseline logistic"         = list(tr = predict(baseline_model, type = "response"),
+                                     te = predict(baseline_model, newdata = test_clean, type = "response"),
+                                     cv = cv_base),
+  "Lasso lambda.1se"          = list(tr = pred_l1se_tr, te = pred_l1se_te, cv = cv_l1se),
+  "Lasso lambda.min"          = list(tr = pred_lmin_tr, te = pred_lmin_te, cv = cv_lmin),
+  "Spline logistic"           = list(tr = pred_spl_tr,  te = pred_spl_te,  cv = cv_spl),
+  "Boosted stumps (4.4)"      = list(tr = pred_44_tr,   te = pred_44_te,   cv = cv_44_auc),
+  "Monotone boosted stumps"   = list(tr = pred_mono_tr, te = pred_mono_te, cv = cv_mono_auc),
+  "Boosting, depth 3 (4.3)"   = list(tr = pred_43_tr,   te = pred_43_te,   cv = cv_43_auc)
+)
+
+plot_models <- c("Baseline logistic", "Lasso lambda.min", "Boosted stumps (4.4)", "Boosting, depth 3 (4.3)")
+imap_dfr(final_models[plot_models], function(m, name) {
+  roc_df(y_test, m$te, sprintf("%s (AUC %.4f)", name, auc_of(y_test, m$te)))
+}) %>%
+  mutate(model = fct_inorder(model)) %>%
+  ggplot(aes(fpr, tpr, colour = model)) +
+  geom_abline(linetype = "dotted", colour = "grey50") +
+  geom_line(linewidth = 0.9) +
+  coord_equal() +
+  scale_colour_manual(values = c("#333333", "#1f77b4", "#2ca02c", "#d62728")) +
+  labs(title = "ROC curves on the 2022 testing set", x = "False positive rate",
+       y = "True positive rate", colour = NULL) +
+  theme_minimal() +
+  theme(legend.position = "bottom", legend.direction = "vertical")
+
+final_table <- imap_dfr(final_models, function(m, name) {
+  r  <- roc(y_test, m$te, direction = "<", quiet = TRUE)
+  ci <- as.numeric(ci.auc(r))
+  tibble(model = name, train_auc = auc_of(y_train, m$tr), cv_auc_2021 = m$cv,
+         test_auc = ci[2], test_ci_95 = sprintf("[%.3f, %.3f]", ci[1], ci[3]),
+         test_gini = 2 * ci[2] - 1)
+}) %>%
+  bind_rows(tibble(model = c("Shallow tree", "Deep tree"),
+                   train_auc = c(auc_tr_shallow, auc_tr_deep), cv_auc_2021 = NA,
+                   test_auc = c(auc_te_shallow, auc_te_deep), test_ci_95 = NA,
+                   test_gini = 2 * c(auc_te_shallow, auc_te_deep) - 1)) %>%
+  mutate(train_minus_cv = train_auc - cv_auc_2021) %>%
+  arrange(test_auc)
+
+final_table %>%
+  mutate(across(where(is.numeric), ~ round(.x, 4))) %>%
+  kable(caption = "AUC on the training set, 10-fold CV on 2021 (out-of-fold), and testing set (2022)")
+```
+
+```{r}
+# Paired DeLong tests on the testing set: is each step a real improvement?
+compare <- list(c("Baseline logistic", "Lasso lambda.min"),
+                c("Lasso lambda.min", "Boosted stumps (4.4)"),
+                c("Boosted stumps (4.4)", "Boosting, depth 3 (4.3)"),
+                c("Boosted stumps (4.4)", "Monotone boosted stumps"),
+                c("Spline logistic", "Boosted stumps (4.4)"))
+map_dfr(compare, function(p) {
+  r1 <- roc(y_test, final_models[[p[1]]]$te, direction = "<", quiet = TRUE)
+  r2 <- roc(y_test, final_models[[p[2]]]$te, direction = "<", quiet = TRUE)
+  tibble(from = p[1], to = p[2], auc_difference = round(auc(r2) - auc(r1), 4),
+         p_value = signif(roc.test(r1, r2, method = "delong", paired = TRUE)$p.value, 3))
+}) %>%
+  kable(caption = "Paired DeLong tests, 2022 testing set")
+
+# Calibration in the large: failures are over-represented in the sample
+tibble(model = names(final_models),
+       mean_predicted_pd_2022 = map_dbl(final_models, ~ mean(.x$te)),
+       observed_failure_rate_2022 = mean(y_test)) %>%
+  mutate(across(-model, ~ round(.x, 4))) %>%
+  kable(caption = "Average predicted probability vs observed failure rate, 2022")
+```
+
+I compare all models across train, 10-fold CV, and 2022 test AUCs (with 95% CIs and paired DeLong tests), and check average predicted probabilities against the 2022 failure rate. I do this to verify which performance gains are statistically significant and choose a practical model for a regulated bank. I conclude that although Depth-3 boosting gets the highest test AUC (`0.8006`, $p < 0.001$), **Monotone Boosted Stumps** (`0.7868`, $p = 0.10$ vs free stumps) or **Spline Logistic Regression** (`0.7772`) are better choices for a bank because they have no opaque interactions and every ratio acts in a sensible direction—though their predicted scores (~22%) must be recalibrated to the true population failure rate before being used as PDs.
